@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zen Mode
 // @namespace    https://github.com/tizee-tampermonkey-scripts/tampermonkey-zen-mode
-// @version      2.2.6
+// @version      2.2.7
 // @description  Hide YouTube home screen for a more zen experience
 // @icon         https://github.com/user-attachments/assets/c69e30bb-84cb-4876-8562-bc8949ede88a
 // @author       tizee
@@ -123,9 +123,15 @@
     observer: null,
 
     init() {
+      if (this.attributeCallbacks.length === 0 || !document.body) return;
+
+      const attributeFilter = [
+        ...new Set(this.attributeCallbacks.map((entry) => entry.attribute)),
+      ];
+
       this.observer = new MutationObserver((mutations) => {
         for (const mutation of mutations) {
-          if (mutation.type !== "attribute" || !mutation.target) continue;
+          if (mutation.type !== "attributes" || !mutation.target) continue;
 
           for (const entry of this.attributeCallbacks) {
             if (
@@ -140,7 +146,7 @@
 
       this.observer.observe(document.body, {
         attributes: true,
-        attributeOldValue: true,
+        attributeFilter,
         subtree: true,
       });
     },
@@ -162,28 +168,6 @@
   // Hide elements using global MutationObserver (attribute changes)
   function hideViaObserver(selector, attribute, callback) {
     observerRegistry.registerAttributeChange(selector, attribute, callback);
-  }
-
-  // Hide elements using requestAnimationFrame
-  function hideViaRAF(selector, callback) {
-    const el = document.querySelector(selector);
-
-    requestAnimationFrame(() => {
-      if (el) {
-        callback(el);
-      }
-    });
-  }
-
-  // Hide elements with timeout
-  function hideViaTimeout(selector, callback, ms) {
-    const el = document.querySelector(selector);
-
-    setTimeout(() => {
-      if (el) {
-        callback(el);
-      }
-    }, ms);
   }
 
   // YouTube specific zen mode
@@ -226,17 +210,22 @@
     'div[data-testid="placementTracking"] > article',
     '[data-testid="top-impression-pixel"]',
   ].join(", ");
-  const X_BOOSTED_SELECTOR =
-    'article > span svg[data-icon="icon-rocket"], article > div > span svg[data-icon="icon-rocket"]';
+  const X_ARTICLE_PROMOTED_SELECTOR = [
+    'svg[data-icon="icon-rocket"]',
+    'svg[data-icon="icon-promoted-square-fill"]',
+    'a[href*="paid-partnerships-policy"]',
+  ].join(", ");
   const X_PROMOTED_LABELS = new Set([
     "ad",
     "boosted",
+    "paid partnership",
     "广告",
     "promoted",
     "推广",
     "已推广",
     "sponsored",
     "赞助",
+    "付费合作",
     "anzeige",
     "gesponsert",
     "publicité",
@@ -246,68 +235,145 @@
     "annuncio",
     "promosso",
   ]);
-  let xTimelineRepairScheduled = false;
-  const xPromotedLabelCache = new WeakMap();
+  const X_PROMOTED_PREFIXES = ["boosted ", "promoted ", "已推广"];
+  let xTimelineRepairRafId = null;
+  let xTimelineObserver = null;
+  const xCellPromotedCache = new WeakMap();
+  const xCellOffsetCache = new WeakMap();
 
   function parseXCellOffset(cell) {
     const match = cell.style.transform.match(/translateY\((-?[\d.]+)px\)/);
     return match ? Number.parseFloat(match[1]) : null;
   }
 
-  // Some X layouts have no ad disclosure wrapper. The label is plain text
-  // inside the tweet header, so match exact label text and ignore tweet content.
-  function hasXPromotedLabel(cell) {
-    const article = cell.querySelector("article");
-    if (!article) return false;
+  function isPromotedLabelText(text, allowPrefix) {
+    const normalized = text.trim().toLowerCase();
+    if (!normalized) return false;
+    if (X_PROMOTED_LABELS.has(normalized)) return true;
+    if (!allowPrefix) return false;
+    return X_PROMOTED_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+  }
 
-    const tweetText = article.querySelector('[data-testid="tweetText"]');
+  function hasOuterArticleMatch(article, selector) {
+    for (const el of article.querySelectorAll(selector)) {
+      if (el.closest("article") === article) return true;
+    }
+    return false;
+  }
 
-    for (const el of article.querySelectorAll("span")) {
-      if (el.children.length > 0) continue;
-      if (!X_PROMOTED_LABELS.has(el.textContent.trim().toLowerCase())) {
-        continue;
+  // Some X layouts have no ad disclosure wrapper. Restrict text matching to
+  // tweet header/social-context regions so tweet body and quotes never match.
+  function hasXPromotedLabel(cell, article) {
+    const isLegacyCell = cell.matches('div[data-testid="cellInnerDiv"]');
+
+    if (isLegacyCell) {
+      const tweetText = article.querySelector('[data-testid="tweetText"]');
+      for (const el of article.querySelectorAll("span")) {
+        if (el.children.length > 0) continue;
+        if (!isPromotedLabelText(el.textContent, false)) continue;
+        if (
+          el.closest(
+            '[data-testid="tweetText"], [data-testid="User-Name"], [data-testid^="card."]'
+          )
+        ) {
+          continue;
+        }
+        if (
+          tweetText &&
+          !(
+            el.compareDocumentPosition(tweetText) &
+            Node.DOCUMENT_POSITION_FOLLOWING
+          )
+        ) {
+          continue;
+        }
+        return true;
       }
+      return false;
+    }
+
+    // New layout: check leading social-context row above the avatar/body row.
+    const leading = article.firstElementChild;
+    if (
+      leading &&
+      !leading.querySelector("[data-post-avatar]") &&
+      leading.closest("article") === article
+    ) {
       if (
-        el.closest(
-          '[data-testid="tweetText"], [data-testid="User-Name"], [data-testid^="card."]'
-        )
+        leading.children.length === 0 &&
+        isPromotedLabelText(leading.textContent, true)
       ) {
-        continue;
+        return true;
       }
-      if (
-        tweetText &&
-        !(
-          el.compareDocumentPosition(tweetText) &
-          Node.DOCUMENT_POSITION_FOLLOWING
-        )
-      ) {
-        continue;
+      for (const el of leading.querySelectorAll("span, div")) {
+        if (el.children.length > 0) continue;
+        if (isPromotedLabelText(el.textContent, true)) return true;
       }
-      return true;
+    }
+
+    // New layout: check right-hand post-actions header cluster (e.g. "Ad" next to More).
+    for (const actions of article.querySelectorAll(
+      '[class*="@container/post-actions"]'
+    )) {
+      if (actions.closest("article") !== article) continue;
+      const trailing = actions.lastElementChild;
+      if (!trailing) continue;
+      for (const el of trailing.querySelectorAll("span, div, button")) {
+        if (el.children.length > 0) continue;
+        if (isPromotedLabelText(el.textContent, false)) return true;
+      }
     }
 
     return false;
   }
 
-  function isXPromotedCell(cell) {
-    if (
-      cell.matches(X_AD_SELECTOR) ||
-      cell.querySelector(X_AD_SELECTOR) ||
-      cell.querySelector(X_BOOSTED_SELECTOR)
-    ) {
+  function computeXPromotedCell(cell) {
+    if (cell.matches(X_AD_SELECTOR) || cell.querySelector(X_AD_SELECTOR)) {
       return true;
     }
 
-    if (!xPromotedLabelCache.has(cell)) {
-      xPromotedLabelCache.set(cell, hasXPromotedLabel(cell));
+    const article = cell.querySelector("article");
+    if (!article) return false;
+
+    if (hasOuterArticleMatch(article, X_ARTICLE_PROMOTED_SELECTOR)) {
+      return true;
     }
 
-    return xPromotedLabelCache.get(cell);
+    return hasXPromotedLabel(cell, article);
+  }
+
+  function isXPromotedCell(cell) {
+    let promoted = xCellPromotedCache.get(cell);
+    if (promoted === undefined) {
+      promoted = computeXPromotedCell(cell);
+      xCellPromotedCache.set(cell, promoted);
+    }
+    return promoted;
+  }
+
+  function hasElementNodes(nodes) {
+    for (const node of nodes) {
+      if (node.nodeType === Node.ELEMENT_NODE) return true;
+    }
+    return false;
+  }
+
+  function containsXCell(nodes) {
+    for (const node of nodes) {
+      if (node.nodeType !== Node.ELEMENT_NODE) continue;
+      if (
+        node.matches(X_CELL_SELECTOR) ||
+        node.querySelector(X_CELL_SELECTOR)
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   function repairXTimeline() {
     if (!location.href.includes("x.com")) return;
-    if (!document.body.classList.contains("zen-mode")) return;
+    if (!document.body?.classList.contains("zen-mode")) return;
 
     const lists = new Set();
     for (const cell of document.querySelectorAll(X_CELL_SELECTOR)) {
@@ -315,22 +381,30 @@
     }
 
     for (const list of lists) {
-      const cells = [...list.children]
-        .filter((cell) => cell.matches?.(X_CELL_SELECTOR))
-        .map((cell) => ({
-          cell,
-          offset: parseXCellOffset(cell),
-          promoted: isXPromotedCell(cell),
+      const cells = [];
+      for (const child of list.children) {
+        if (!child.matches?.(X_CELL_SELECTOR)) continue;
+        const offset = parseXCellOffset(child);
+        xCellOffsetCache.set(child, offset);
+        cells.push({
+          cell: child,
+          offset,
+          promoted: isXPromotedCell(child),
           height: 0,
-        }));
+        });
+      }
 
       if (cells.length === 0) continue;
-      list.dataset.zenTimeline = "";
+      if (!("zenTimeline" in list.dataset)) {
+        list.dataset.zenTimeline = "";
+      }
 
       // Hiding must not depend on the virtualizer. X can add cells before it
       // sets their transform, and offsets are only needed for the shift.
       for (const entry of cells) {
-        entry.cell.toggleAttribute("data-zen-promoted", entry.promoted);
+        if (entry.cell.hasAttribute("data-zen-promoted") !== entry.promoted) {
+          entry.cell.toggleAttribute("data-zen-promoted", entry.promoted);
+        }
       }
 
       const positioned = cells
@@ -348,76 +422,134 @@
 
       let shift = 0;
       for (const entry of positioned) {
-        if (!entry.promoted && shift > 0) {
-          entry.cell.style.setProperty("--zen-timeline-shift", `-${shift}px`);
-          entry.cell.dataset.zenShift = "";
-        } else {
-          entry.cell.style.removeProperty("--zen-timeline-shift");
-          delete entry.cell.dataset.zenShift;
+        const desiredShift = !entry.promoted && shift > 0 ? `-${shift}px` : "";
+        const currentShift = entry.cell.style.getPropertyValue(
+          "--zen-timeline-shift"
+        );
+        if (currentShift !== desiredShift) {
+          if (desiredShift) {
+            entry.cell.style.setProperty("--zen-timeline-shift", desiredShift);
+          } else {
+            entry.cell.style.removeProperty("--zen-timeline-shift");
+          }
         }
+
+        const shouldShift = Boolean(desiredShift);
+        if (entry.cell.hasAttribute("data-zen-shift") !== shouldShift) {
+          entry.cell.toggleAttribute("data-zen-shift", shouldShift);
+        }
+
         if (entry.promoted) shift += entry.height;
       }
+    }
+
+    // Drain mutations produced by our own style/attribute writes so the
+    // observer never schedules a redundant follow-up repair frame.
+    xTimelineObserver?.takeRecords();
+  }
+
+  function resetXTimeline() {
+    for (const list of document.querySelectorAll("[data-zen-timeline]")) {
+      delete list.dataset.zenTimeline;
+    }
+    for (const cell of document.querySelectorAll(
+      "[data-zen-promoted], [data-zen-shift]"
+    )) {
+      cell.removeAttribute("data-zen-promoted");
+      cell.removeAttribute("data-zen-shift");
+      cell.style.removeProperty("--zen-timeline-shift");
     }
   }
 
   function scheduleXTimelineRepair() {
-    if (xTimelineRepairScheduled || !location.href.includes("x.com")) return;
-    xTimelineRepairScheduled = true;
-    requestAnimationFrame(() => {
-      xTimelineRepairScheduled = false;
+    if (
+      xTimelineRepairRafId !== null ||
+      !location.href.includes("x.com") ||
+      !document.body?.classList.contains("zen-mode")
+    ) {
+      return;
+    }
+    xTimelineRepairRafId = requestAnimationFrame(() => {
+      xTimelineRepairRafId = null;
       repairXTimeline();
     });
   }
 
-  function initXTimelineRepair() {
-    const observer = new MutationObserver((mutations) => {
-      let needsRepair = false;
+  function startXTimelineRepair() {
+    if (!location.href.includes("x.com") || !document.body) return;
 
-      for (const mutation of mutations) {
-        if (mutation.type === "attributes") {
-          if (mutation.target.closest?.(X_CELL_SELECTOR)) needsRepair = true;
-          continue;
-        }
+    if (!xTimelineObserver) {
+      xTimelineObserver = new MutationObserver((mutations) => {
+        let needsRepair = false;
 
-        const target =
-          mutation.target instanceof Element
-            ? mutation.target
-            : mutation.target.parentElement;
+        for (const mutation of mutations) {
+          if (mutation.type === "attributes") {
+            const target = mutation.target;
+            if (
+              !(target instanceof Element) ||
+              !target.matches(X_CELL_SELECTOR)
+            ) {
+              continue;
+            }
+            const offset = parseXCellOffset(target);
+            if (xCellOffsetCache.get(target) !== offset) {
+              xCellOffsetCache.set(target, offset);
+              needsRepair = true;
+            }
+            continue;
+          }
 
-        const cell = target?.closest(X_CELL_SELECTOR);
-        if (cell) {
-          xPromotedLabelCache.delete(cell);
-          needsRepair = true;
-        }
+          const target = mutation.target;
+          if (!(target instanceof Element) || target.closest("#zen-container")) {
+            continue;
+          }
 
-        for (const node of mutation.addedNodes) {
-          if (node.nodeType !== Node.ELEMENT_NODE) continue;
+          const cell = target.closest(X_CELL_SELECTOR);
+          if (cell) {
+            if (
+              hasElementNodes(mutation.addedNodes) ||
+              hasElementNodes(mutation.removedNodes)
+            ) {
+              xCellPromotedCache.delete(cell);
+              needsRepair = true;
+            }
+            continue;
+          }
+
           if (
-            node.matches?.(X_CELL_SELECTOR) ||
-            node.querySelector?.(X_CELL_SELECTOR)
+            containsXCell(mutation.addedNodes) ||
+            containsXCell(mutation.removedNodes)
           ) {
             needsRepair = true;
-            break;
           }
         }
-      }
 
-      if (needsRepair) scheduleXTimelineRepair();
-    });
+        if (needsRepair) scheduleXTimelineRepair();
+      });
 
-    observer.observe(document.body, {
-      childList: true,
-      characterData: true,
-      attributes: true,
-      attributeFilter: ["style"],
-      subtree: true,
-    });
-    window.addEventListener("scroll", scheduleXTimelineRepair, {
-      passive: true,
-      capture: true,
-    });
-    window.addEventListener("resize", scheduleXTimelineRepair);
-    scheduleXTimelineRepair();
+      xTimelineObserver.observe(document.body, {
+        childList: true,
+        attributes: true,
+        attributeFilter: ["style"],
+        subtree: true,
+      });
+      window.addEventListener("resize", scheduleXTimelineRepair);
+    }
+
+    repairXTimeline();
+  }
+
+  function stopXTimelineRepair() {
+    if (xTimelineRepairRafId !== null) {
+      cancelAnimationFrame(xTimelineRepairRafId);
+      xTimelineRepairRafId = null;
+    }
+    if (xTimelineObserver) {
+      xTimelineObserver.disconnect();
+      xTimelineObserver = null;
+    }
+    window.removeEventListener("resize", scheduleXTimelineRepair);
+    resetXTimeline();
   }
 
   // X (Twitter) specific zen mode
@@ -429,11 +561,20 @@
       .zen-mode [data-zen-promoted] {
         display: none !important;
       }
+      .zen-mode aside div:has(> div form[role="search"]):has(> section) {
+        top: var(--safe-area-top, 0px) !important;
+        bottom: auto !important;
+      }
     `);
 
-    // Recommendation cards in the right sidebar. The search box stays visible.
-    // New layout nests cards in aside/section; the legacy layout uses aside
-    // cards directly under sidebarColumn.
+    // New layout: hide all sidebar <section> cards below the search bar
+    // while keeping the search bar and footer <nav> visible.
+    hideItemStyle(
+      "new sidebar sections",
+      'aside div:has(form[role="search"]) ~ section'
+    );
+
+    // Legacy layout sidebar cards directly under sidebarColumn.
     hideItemStyle("sidebar cards", '[data-testid="sidebarColumn"] aside');
     hideItemStyle(
       "trending card",
@@ -457,8 +598,6 @@
       "premium ad",
       'div[data-testid="super-upsell-UpsellCardRenderProperties"]'
     );
-
-    initXTimelineRepair();
   }
 
   // Get appropriate zen mode for current site
@@ -513,7 +652,7 @@
     if (container.dataset.enabled === "true") {
       document.body.classList.add("zen-mode");
       container.classList.add("active");
-      repairXTimeline();
+      startXTimelineRepair();
     }
 
     // Toggle functionality
@@ -523,28 +662,19 @@
       container.dataset.enabled = newState;
       // Save new state to localStorage
       localStorage.setItem("zen-mode", newState);
-      if (newState) repairXTimeline();
+      if (newState) {
+        startXTimelineRepair();
+      } else {
+        stopXTimelineRepair();
+      }
     });
 
-    // Dragging functionality
+    // Dragging functionality (attach document listeners only during active drag)
     let isDragging = false;
     let startX, startY;
     let containerRect;
 
-    const startDragging = (e) => {
-      isDragging = true;
-      containerRect = container.getBoundingClientRect();
-      startX = e.clientX - containerRect.left;
-      startY = e.clientY - containerRect.top;
-      container.style.transition = "none";
-      container.style.cursor = "grabbing";
-      document.body.style.cursor = "grabbing";
-    };
-
-    container.addEventListener("mousedown", startDragging);
-    title.addEventListener("mousedown", startDragging);
-
-    document.addEventListener("mousemove", (e) => {
+    const handleDragMove = (e) => {
       if (!isDragging) return;
       e.preventDefault();
       const newX = e.clientX - startX;
@@ -555,11 +685,14 @@
       const boundedY = Math.max(0, Math.min(maxY, newY));
       container.style.left = `${boundedX}px`;
       container.style.top = `${boundedY}px`;
-    });
+    };
 
-    document.addEventListener("mouseup", () => {
+    const stopDragging = () => {
       if (!isDragging) return;
       isDragging = false;
+      document.removeEventListener("mousemove", handleDragMove);
+      document.removeEventListener("mouseup", stopDragging);
+      window.removeEventListener("blur", stopDragging);
       container.style.cursor = "move";
       document.body.style.cursor = "";
       container.style.transition = "";
@@ -567,7 +700,23 @@
         x: parseInt(container.style.left),
         y: parseInt(container.style.top),
       });
-    });
+    };
+
+    const startDragging = (e) => {
+      if (e.target.closest?.("#zen-toggle")) return;
+      isDragging = true;
+      containerRect = container.getBoundingClientRect();
+      startX = e.clientX - containerRect.left;
+      startY = e.clientY - containerRect.top;
+      container.style.transition = "none";
+      container.style.cursor = "grabbing";
+      document.body.style.cursor = "grabbing";
+      document.addEventListener("mousemove", handleDragMove);
+      document.addEventListener("mouseup", stopDragging);
+      window.addEventListener("blur", stopDragging);
+    };
+
+    container.addEventListener("mousedown", startDragging);
 
     container.appendChild(title);
     container.appendChild(button);
