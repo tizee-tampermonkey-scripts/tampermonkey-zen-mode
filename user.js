@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zen Mode
 // @namespace    https://github.com/tizee-tampermonkey-scripts/tampermonkey-zen-mode
-// @version      2.2.7
+// @version      2.2.8
 // @description  Hide YouTube home screen for a more zen experience
 // @icon         https://github.com/user-attachments/assets/c69e30bb-84cb-4876-8562-bc8949ede88a
 // @author       tizee
@@ -214,6 +214,8 @@
     'svg[data-icon="icon-rocket"]',
     'svg[data-icon="icon-promoted-square-fill"]',
     'a[href*="paid-partnerships-policy"]',
+    'a[href*="?twclid="]',
+    'a[href*="&twclid="]',
   ].join(", ");
   const X_PROMOTED_LABELS = new Set([
     "ad",
@@ -236,6 +238,8 @@
     "promosso",
   ]);
   const X_PROMOTED_PREFIXES = ["boosted ", "promoted ", "已推广"];
+  const X_AD_CARD_LABEL_RE =
+    /^(?:ad from |anzeige von |publicit[ée] de |anuncio de |annuncio di |.+的广告$|.+からの広告$)/i;
   let xTimelineRepairRafId = null;
   let xTimelineObserver = null;
   const xCellPromotedCache = new WeakMap();
@@ -305,7 +309,7 @@
       ) {
         return true;
       }
-      for (const el of leading.querySelectorAll("span, div")) {
+      for (const el of leading.querySelectorAll("a, span, div")) {
         if (el.children.length > 0) continue;
         if (isPromotedLabelText(el.textContent, true)) return true;
       }
@@ -318,9 +322,18 @@
       if (actions.closest("article") !== article) continue;
       const trailing = actions.lastElementChild;
       if (!trailing) continue;
-      for (const el of trailing.querySelectorAll("span, div, button")) {
+      for (const el of trailing.querySelectorAll("a, span, div, button")) {
         if (el.children.length > 0) continue;
         if (isPromotedLabelText(el.textContent, false)) return true;
+      }
+    }
+
+    // New layout: check external ad card/CTA disclosure links (e.g. "Ad from icann.org").
+    for (const link of article.querySelectorAll('a[target="_blank"]')) {
+      if (link.closest("article") !== article) continue;
+      for (const el of link.querySelectorAll("div, span")) {
+        if (el.children.length > 0) continue;
+        if (X_AD_CARD_LABEL_RE.test(el.textContent.trim())) return true;
       }
     }
 
