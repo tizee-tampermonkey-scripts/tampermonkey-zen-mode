@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zen Mode
 // @namespace    https://github.com/tizee-tampermonkey-scripts/tampermonkey-zen-mode
-// @version      2.2.8
+// @version      2.2.9
 // @description  Hide YouTube home screen for a more zen experience
 // @icon         https://github.com/user-attachments/assets/c69e30bb-84cb-4876-8562-bc8949ede88a
 // @author       tizee
@@ -117,57 +117,10 @@
     }
   `);
 
-  // Global MutationObserver with registry pattern
-  const observerRegistry = {
-    attributeCallbacks: [], // { selector, attribute, callback }
-    observer: null,
-
-    init() {
-      if (this.attributeCallbacks.length === 0 || !document.body) return;
-
-      const attributeFilter = [
-        ...new Set(this.attributeCallbacks.map((entry) => entry.attribute)),
-      ];
-
-      this.observer = new MutationObserver((mutations) => {
-        for (const mutation of mutations) {
-          if (mutation.type !== "attributes" || !mutation.target) continue;
-
-          for (const entry of this.attributeCallbacks) {
-            if (
-              mutation.attributeName === entry.attribute &&
-              mutation.target.matches?.(entry.selector)
-            ) {
-              entry.callback(mutation.target);
-            }
-          }
-        }
-      });
-
-      this.observer.observe(document.body, {
-        attributes: true,
-        attributeFilter,
-        subtree: true,
-      });
-    },
-
-    registerAttributeChange(selector, attribute, callback) {
-      this.attributeCallbacks.push({ selector, attribute, callback });
-      // Handle existing element
-      const el = document.querySelector(selector);
-      if (el) callback(el);
-    },
-  };
-
   // Hide elements with CSS
   function hideItemStyle(tagName, selector) {
     GM_addStyle(`.zen-mode ${selector} { display: none !important; }`);
     console.debug(`${tagName} hidden in zen mode`);
-  }
-
-  // Hide elements using global MutationObserver (attribute changes)
-  function hideViaObserver(selector, attribute, callback) {
-    observerRegistry.registerAttributeChange(selector, attribute, callback);
   }
 
   // YouTube specific zen mode
@@ -192,10 +145,7 @@
     hideItemStyle("header bar", ".bili-header__bar .left-entry");
     hideItemStyle("ad card", ".adcard");
     hideItemStyle("slide ad", "#slide_ad");
-    hideViaObserver(".nav-search-input", "placeholder", (el) => {
-      el.placeholder = "";
-      console.debug("Placeholder hidden");
-    });
+    GM_addStyle(".zen-mode .nav-search-input::placeholder { opacity: 0; }");
   }
 
   // X timeline is virtualized with absolutely positioned cells. Hiding a cell
@@ -622,9 +572,6 @@
 
   const ZenMode = once(GetZenMode());
   ZenMode();
-
-  // Initialize global observer after zen mode functions register their callbacks
-  observerRegistry.init();
 
   // Create toggle button UI
   function createToggleButton() {
